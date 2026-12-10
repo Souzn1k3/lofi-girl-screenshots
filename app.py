@@ -97,6 +97,13 @@ DEMO_SCREENSHOTS = [
     ),
 ]
 
+SORT_OPTIONS = {
+    "new": "s.created_at DESC, s.id DESC",
+    "old": "s.created_at ASC, s.id ASC",
+    "title_asc": "s.title COLLATE NOCASE ASC",
+    "title_desc": "s.title COLLATE NOCASE DESC",
+}
+
 
 def get_db():
     if "db" not in g:
@@ -249,6 +256,17 @@ def load_logged_in_user():
         session.clear()
 
 
+@app.errorhandler(403)
+def forbidden(error):
+    return (
+        render_template(
+            "error.html",
+            message="Доступ запрещён: этот скриншот принадлежит другому пользователю.",
+        ),
+        403,
+    )
+
+
 @app.errorhandler(404)
 def not_found(error):
     return render_template("error.html", message="Страница или запись не найдены."), 404
@@ -277,6 +295,10 @@ def index():
 
     query = request.args.get("q", "").strip()
     selected_mood = request.args.get("mood", "").strip()
+    selected_stream = request.args.get("stream", "").strip()
+    sort = request.args.get("sort", "new").strip()
+    if sort not in SORT_OPTIONS:
+        sort = "new"
 
     sql = """
         SELECT s.*, st.title AS stream_title, st.url AS stream_url
@@ -287,14 +309,20 @@ def index():
     params = [user_id]
 
     if query:
-        sql += " AND LOWER(s.title) LIKE LOWER(?)"
-        params.append("%" + query + "%")
+        sql += " AND (LOWER(s.title) LIKE LOWER(?) OR LOWER(s.description) LIKE LOWER(?))"
+        like = "%" + query + "%"
+        params.append(like)
+        params.append(like)
 
     if selected_mood:
         sql += " AND s.mood = ?"
         params.append(selected_mood)
 
-    sql += " ORDER BY s.id DESC"
+    if selected_stream.isdigit():
+        sql += " AND s.stream_id = ?"
+        params.append(int(selected_stream))
+
+    sql += " ORDER BY " + SORT_OPTIONS[sort]
 
     screenshots = db.execute(sql, params).fetchall()
 
@@ -311,6 +339,8 @@ def index():
         ).fetchall()
     ]
 
+    streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
+
     total_count = db.execute(
         "SELECT COUNT(*) AS count FROM screenshots WHERE user_id = ?",
         (user_id,),
@@ -322,7 +352,10 @@ def index():
         total_count=total_count,
         query=query,
         selected_mood=selected_mood,
+        selected_stream=selected_stream,
+        sort=sort,
         moods=moods,
+        streams=streams,
     )
 
 
@@ -334,13 +367,16 @@ def detail(screenshot_id):
         SELECT s.*, st.title AS stream_title, st.url AS stream_url
         FROM screenshots AS s
         LEFT JOIN streams AS st ON st.id = s.stream_id
-        WHERE s.id = ? AND s.user_id = ?
+        WHERE s.id = ?
         """,
-        (screenshot_id, g.user["id"]),
+        (screenshot_id,),
     ).fetchone()
 
     if screenshot is None:
         abort(404)
+
+    if screenshot["user_id"] != g.user["id"]:
+        abort(403)
 
     return render_template("detail.html", screenshot=screenshot)
 
@@ -399,12 +435,15 @@ def add_screenshot():
 def edit_screenshot(screenshot_id):
     db = get_db()
     screenshot = db.execute(
-        "SELECT * FROM screenshots WHERE id = ? AND user_id = ?",
-        (screenshot_id, g.user["id"]),
+        "SELECT * FROM screenshots WHERE id = ?",
+        (screenshot_id,),
     ).fetchone()
 
     if screenshot is None:
         abort(404)
+
+    if screenshot["user_id"] != g.user["id"]:
+        abort(403)
 
     streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
 
@@ -460,12 +499,15 @@ def edit_screenshot(screenshot_id):
 def delete_screenshot(screenshot_id):
     db = get_db()
     screenshot = db.execute(
-        "SELECT id FROM screenshots WHERE id = ? AND user_id = ?",
-        (screenshot_id, g.user["id"]),
+        "SELECT id, user_id FROM screenshots WHERE id = ?",
+        (screenshot_id,),
     ).fetchone()
 
     if screenshot is None:
         abort(404)
+
+    if screenshot["user_id"] != g.user["id"]:
+        abort(403)
 
     db.execute(
         "DELETE FROM screenshots WHERE id = ? AND user_id = ?",

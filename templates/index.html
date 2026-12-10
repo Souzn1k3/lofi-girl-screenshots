@@ -10,7 +10,7 @@
 
 <form method="GET" action="{{ url_for('index') }}">
     <p>
-        <label for="q">Поиск по названию</label><br>
+        <label for="q">Поиск по названию и описанию</label><br>
         <input type="text" id="q" name="q" value="{{ query }}">
     </p>
 
@@ -24,14 +24,34 @@
         </select>
     </p>
 
-    <button type="submit">Найти</button>
+    <p>
+        <label for="stream">Стрим</label><br>
+        <select id="stream" name="stream">
+            <option value="">Все стримы</option>
+            {% for stream in streams %}
+                <option value="{{ stream['id'] }}" {% if stream['id']|string == selected_stream %}selected{% endif %}>{{ stream['title'] }}</option>
+            {% endfor %}
+        </select>
+    </p>
 
-    {% if query or selected_mood %}
+    <p>
+        <label for="sort">Сортировка</label><br>
+        <select id="sort" name="sort">
+            <option value="new" {% if sort == 'new' %}selected{% endif %}>Сначала новые</option>
+            <option value="old" {% if sort == 'old' %}selected{% endif %}>Сначала старые</option>
+            <option value="title_asc" {% if sort == 'title_asc' %}selected{% endif %}>По названию (А-Я)</option>
+            <option value="title_desc" {% if sort == 'title_desc' %}selected{% endif %}>По названию (Я-А)</option>
+        </select>
+    </p>
+
+    <button type="submit">Применить</button>
+
+    {% if query or selected_mood or selected_stream %}
         <a href="{{ url_for('index') }}">Сбросить</a>
     {% endif %}
 </form>
 
-{% if query or selected_mood %}
+{% if query or selected_mood or selected_stream %}
     <p>Найдено: {{ screenshots|length }} из {{ total_count }}</p>
 {% endif %}
 
