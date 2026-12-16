@@ -2,6 +2,7 @@ import pytest
 
 from app import (
     SORT_OPTIONS,
+    escape_like,
     get_available_images,
     normalize_sort,
     parse_stream_id,
@@ -28,6 +29,25 @@ def test_validate_registration_accepts_valid_data():
         ("a" * 50, []),
         ("a" * 51, ["Имя пользователя не должно быть длиннее 50 символов."]),
         ("   ", ["Имя пользователя должно содержать минимум 3 символа."]),
+        (
+            "bad name",
+            [
+                "Имя пользователя может содержать только латинские буквы, цифры и знак подчёркивания."
+            ],
+        ),
+        (
+            "user-name",
+            [
+                "Имя пользователя может содержать только латинские буквы, цифры и знак подчёркивания."
+            ],
+        ),
+        (
+            "имя_пользователя",
+            [
+                "Имя пользователя может содержать только латинские буквы, цифры и знак подчёркивания."
+            ],
+        ),
+        ("lofi_fan_123", []),
     ],
 )
 def test_validate_registration_username_boundaries(username, expected_errors):
@@ -188,6 +208,20 @@ def test_normalize_sort_keeps_known_options(value):
 )
 def test_normalize_sort_falls_back_to_new(value):
     assert normalize_sort(value) == "new"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("plain", "plain"),
+        ("100%", "100\\%"),
+        ("my_shot", "my\\_shot"),
+        ("back\\slash", "back\\\\slash"),
+        ("%_\\", "\\%\\_\\\\"),
+    ],
+)
+def test_escape_like_escapes_wildcards(value, expected):
+    assert escape_like(value) == expected
 
 
 def test_get_available_images_filters_extensions_and_sorts(tmp_path):

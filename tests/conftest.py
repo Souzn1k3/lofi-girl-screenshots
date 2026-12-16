@@ -11,30 +11,50 @@ if PROJECT_ROOT not in sys.path:
 from app import DEMO_PASSWORD, DEMO_USERNAME, create_app
 
 
+def build_test_app(base_dir, **overrides):
+    """Создаёт тестовое приложение с изолированными БД, сессиями и картинками."""
+    base_dir = os.fspath(base_dir)
+    os.makedirs(base_dir, exist_ok=True)
+    images_dir = os.path.join(base_dir, "images")
+    os.makedirs(images_dir, exist_ok=True)
+    for name in ("winter_love.png", "submerge.png", "sakura_fuji.png"):
+        with open(os.path.join(images_dir, name), "wb") as handle:
+            handle.write(b"fake image")
+    with open(os.path.join(images_dir, "notes.txt"), "w", encoding="utf-8") as handle:
+        handle.write("not an image")
+
+    config = {
+        "TESTING": True,
+        "SECRET_KEY": "test-secret-key",
+        "DATABASE": os.path.join(base_dir, "test.db"),
+        "SESSION_DIR": os.path.join(base_dir, "sessions"),
+        "IMAGES_DIR": images_dir,
+        "WTF_CSRF_ENABLED": False,
+    }
+    config.update(overrides)
+    return create_app(config)
+
+
 @pytest.fixture
 def app(tmp_path):
     """Тестовое приложение с отдельными БД, сессиями и папкой картинок в tmp_path."""
-    images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    for name in ("winter_love.png", "submerge.png", "sakura_fuji.png"):
-        (images_dir / name).write_bytes(b"fake image")
-    (images_dir / "notes.txt").write_text("not an image", encoding="utf-8")
+    return build_test_app(tmp_path)
 
-    application = create_app(
-        {
-            "TESTING": True,
-            "SECRET_KEY": "test-secret-key",
-            "DATABASE": str(tmp_path / "test.db"),
-            "SESSION_FILE_DIR": str(tmp_path / "sessions"),
-            "IMAGES_DIR": str(images_dir),
-        }
-    )
-    yield application
+
+@pytest.fixture
+def csrf_app(tmp_path):
+    """Тестовое приложение с включённой CSRF-защитой форм."""
+    return build_test_app(tmp_path / "csrf", WTF_CSRF_ENABLED=True)
 
 
 @pytest.fixture
 def client(app):
     return app.test_client()
+
+
+@pytest.fixture
+def csrf_client(csrf_app):
+    return csrf_app.test_client()
 
 
 @pytest.fixture

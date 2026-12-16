@@ -17,9 +17,10 @@
 {% endif %}
 
 <form method="POST" action="{{ url_for('register') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
     <p>
-        <label for="username">Имя пользователя</label><br>
+        <label for="username">Имя пользователя (латинские буквы, цифры, _)</label><br>
         <input type="text" id="username" name="username" value="{{ username|default('') }}">
     </p>
 

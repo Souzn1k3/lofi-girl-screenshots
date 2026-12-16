@@ -1,4 +1,5 @@
 import html
+import re
 
 import pytest
 from werkzeug.security import check_password_hash
@@ -16,6 +17,15 @@ VALID_SCREENSHOT_FORM = {
 
 def page(response):
     return html.unescape(response.get_data(as_text=True))
+
+
+CSRF_PATTERN = re.compile(r'name="csrf_token"[^>]*value="([^"]+)"')
+
+
+def extract_csrf_token(response):
+    match = CSRF_PATTERN.search(response.get_data(as_text=True))
+    assert match is not None, "csrf token not found in page"
+    return match.group(1)
 
 
 def register_user(client, username="intruder", password="secret123"):
@@ -133,6 +143,14 @@ def test_register_rejects_duplicate_username(client, db):
                 "password_confirm": "secret123",
             },
             "Имя пользователя должно содержать минимум 3 символа.",
+        ),
+        (
+            {
+                "username": "bad name",
+                "password": "secret123",
+                "password_confirm": "secret123",
+            },
+            "Имя пользователя может содержать только латинские буквы, цифры и знак подчёркивания.",
         ),
         (
             {
@@ -468,6 +486,95 @@ def test_logout_clears_session(auth_client):
     assert auth_client.get("/").status_code == 302
 
 
+def test_unicode_digit_stream_filter_is_ignored(auth_client):
+    response = auth_client.get("/", query_string={"stream": "²"})
+
+    assert response.status_code == 200
+    text = page(response)
+    assert "A Winter's Love" in text
+    assert "Submerge" in text
+    assert "Sakura and Fuji" in text
+
+
+@pytest.mark.parametrize("query", ["Библиотека", "БИБЛИОТЕКА", "библиотека"])
+def test_search_is_case_insensitive_for_cyrillic(auth_client, query):
+    response = auth_client.get("/", query_string={"q": query})
+
+    assert response.status_code == 200
+    text = page(response)
+    assert "Submerge" in text
+    assert "A Winter's Love" not in text
+    assert "Sakura and Fuji" not in text
+
+
+@pytest.mark.parametrize("query", ["%", "_"])
+def test_search_treats_like_wildcards_as_plain_text(auth_client, query):
+    response = auth_client.get("/", query_string={"q": query})
+
+    assert response.status_code == 200
+    text = page(response)
+    assert "Ничего не найдено" in text
+    assert "A Winter's Love" not in text
+
+
+def test_search_finds_literal_percent_sign(auth_client, db):
+    db.execute(
+        """
+        INSERT INTO screenshots (user_id, title, description, mood, image)
+        SELECT id, '100% Lofi', 'desc', '', ''
+        FROM users WHERE username = ?
+        """,
+        (DEMO_USERNAME,),
+    )
+
+    response = auth_client.get("/", query_string={"q": "100%"})
+
+    assert response.status_code == 200
+    text = page(response)
+    assert "100% Lofi" in text
+    assert "A Winter's Love" not in text
+
+
+def test_csrf_rejects_post_without_token(csrf_client):
+    response = csrf_client.post(
+        "/login", data={"username": DEMO_USERNAME, "password": DEMO_PASSWORD}
+    )
+
+    assert response.status_code == 400
+    assert "не прошла проверку безопасности" in page(response)
+    with csrf_client.session_transaction() as sess:
+        assert "user_id" not in sess
+
+
+def test_csrf_token_from_form_allows_login(csrf_client):
+    login_page = csrf_client.get("/login")
+    token = extract_csrf_token(login_page)
+
+    response = csrf_client.post(
+        "/login",
+        data={
+            "username": DEMO_USERNAME,
+            "password": DEMO_PASSWORD,
+            "csrf_token": token,
+        },
+    )
+
+    assert response.status_code == 302
+    assert response.headers["Location"] == "/"
+    with csrf_client.session_transaction() as sess:
+        assert "user_id" in sess
+
+
+@pytest.mark.parametrize(
+    "path", ["/", "/screenshots/1", "/screenshots/1/edit", "/screenshots/add"]
+)
+def test_post_forms_contain_csrf_token(auth_client, path):
+    response = auth_client.get(path)
+
+    assert response.status_code == 200
+    assert 'name="csrf_token"' in page(response)
+
+
 def test_deleted_demo_screenshots_are_not_reseeded_after_restart(
     app, auth_client, db, db_path
 ):
@@ -481,8 +588,9 @@ def test_deleted_demo_screenshots_are_not_reseeded_after_restart(
             "TESTING": True,
             "SECRET_KEY": app.config["SECRET_KEY"],
             "DATABASE": db_path,
-            "SESSION_FILE_DIR": app.config["SESSION_FILE_DIR"],
+            "SESSION_DIR": app.config["SESSION_DIR"],
             "IMAGES_DIR": app.config["IMAGES_DIR"],
+            "WTF_CSRF_ENABLED": False,
         }
     )
     restarted_client = restarted_app.test_client()

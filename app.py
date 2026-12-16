@@ -1,7 +1,9 @@
 import functools
 import os
+import re
 import sqlite3
 
+from cachelib.file import FileSystemCache
 from flask import (
     Flask,
     abort,
@@ -14,7 +16,10 @@ from flask import (
     url_for,
 )
 from flask_session import Session
+from flask_wtf.csrf import CSRFError, CSRFProtect
 from werkzeug.security import check_password_hash, generate_password_hash
+
+csrf = CSRFProtect()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -59,6 +64,7 @@ MAX_DESCRIPTION_LENGTH = 1000
 MAX_MOOD_LENGTH = 60
 
 ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_]+")
 
 STREAMS = [
     (
@@ -102,8 +108,8 @@ DEMO_SCREENSHOTS = [
 SORT_OPTIONS = {
     "new": "s.created_at DESC, s.id DESC",
     "old": "s.created_at ASC, s.id ASC",
-    "title_asc": "s.title COLLATE NOCASE ASC",
-    "title_desc": "s.title COLLATE NOCASE DESC",
+    "title_asc": "py_lower(s.title) ASC, s.id ASC",
+    "title_desc": "py_lower(s.title) DESC, s.id DESC",
 }
 
 
@@ -112,6 +118,14 @@ def normalize_sort(value):
     if value not in SORT_OPTIONS:
         return "new"
     return value
+
+
+def escape_like(value):
+    return (
+        value.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
 
 
 def validate_registration(username, password, password_confirm):
@@ -125,6 +139,10 @@ def validate_registration(username, password, password_confirm):
         errors.append("Имя пользователя должно содержать минимум 3 символа.")
     elif len(username) > MAX_USERNAME_LENGTH:
         errors.append("Имя пользователя не должно быть длиннее 50 символов.")
+    elif not USERNAME_PATTERN.fullmatch(username):
+        errors.append(
+            "Имя пользователя может содержать только латинские буквы, цифры и знак подчёркивания."
+        )
 
     if len(password) < MIN_PASSWORD_LENGTH:
         errors.append("Пароль должен содержать минимум 6 символов.")
@@ -244,20 +262,21 @@ def seed_demo_data(db):
 
 def init_db(db_path):
     db = sqlite3.connect(db_path)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executescript(SCHEMA)
 
-    seeded = db.execute(
-        "SELECT value FROM app_meta WHERE key = 'seeded'"
-    ).fetchone()
+        seeded = db.execute(
+            "SELECT value FROM app_meta WHERE key = 'seeded'"
+        ).fetchone()
 
-    if seeded is None:
-        seed_demo_data(db)
-        db.execute("INSERT INTO app_meta (key, value) VALUES ('seeded', '1')")
-        db.commit()
-
-    db.close()
+        if seeded is None:
+            seed_demo_data(db)
+            db.execute("INSERT INTO app_meta (key, value) VALUES ('seeded', '1')")
+            db.commit()
+    finally:
+        db.close()
 
 
 def login_required(view):
@@ -274,10 +293,12 @@ def create_app(test_config=None):
     app = Flask(__name__)
 
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "lofi-girl-dev-secret-key")
-    app.config["SESSION_TYPE"] = "filesystem"
-    app.config["SESSION_FILE_DIR"] = os.path.join(app.root_path, ".flask_session")
+    app.config["SESSION_TYPE"] = "cachelib"
     app.config["SESSION_PERMANENT"] = False
-    app.config["SESSION_USE_SIGNER"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_DIR"] = os.environ.get(
+        "SESSION_DIR", os.path.join(app.root_path, ".flask_session")
+    )
     app.config["DATABASE"] = os.environ.get(
         "LOFI_DB", os.path.join(app.root_path, "gallery.db")
     )
@@ -286,7 +307,11 @@ def create_app(test_config=None):
     if test_config:
         app.config.update(test_config)
 
+    app.config["SESSION_CACHELIB"] = FileSystemCache(
+        app.config["SESSION_DIR"], threshold=500
+    )
     Session(app)
+    csrf.init_app(app)
 
     db_path = app.config["DATABASE"]
     images_dir = app.config["IMAGES_DIR"]
@@ -296,6 +321,12 @@ def create_app(test_config=None):
             g.db = sqlite3.connect(db_path)
             g.db.row_factory = sqlite3.Row
             g.db.execute("PRAGMA foreign_keys = ON")
+            g.db.create_function(
+                "py_lower",
+                1,
+                lambda value: value.lower() if isinstance(value, str) else value,
+                deterministic=True,
+            )
         return g.db
 
     @app.teardown_appcontext
@@ -342,6 +373,16 @@ def create_app(test_config=None):
 
         if g.user is None:
             session.clear()
+
+    @app.errorhandler(CSRFError)
+    def csrf_error(error):
+        return (
+            render_template(
+                "error.html",
+                message="Форма устарела или не прошла проверку безопасности. Обновите страницу и попробуйте снова.",
+            ),
+            400,
+        )
 
     @app.errorhandler(403)
     def forbidden(error):
@@ -391,8 +432,11 @@ def create_app(test_config=None):
         params = [user_id]
 
         if query:
-            sql += " AND (LOWER(s.title) LIKE LOWER(?) OR LOWER(s.description) LIKE LOWER(?))"
-            like = "%" + query + "%"
+            sql += (
+                " AND (py_lower(s.title) LIKE py_lower(?) ESCAPE '\\'"
+                " OR py_lower(s.description) LIKE py_lower(?) ESCAPE '\\')"
+            )
+            like = "%" + escape_like(query) + "%"
             params.append(like)
             params.append(like)
 
@@ -400,9 +444,10 @@ def create_app(test_config=None):
             sql += " AND s.mood = ?"
             params.append(selected_mood)
 
-        if selected_stream.isdigit():
+        filtered_stream_id, _ = parse_stream_id(selected_stream)
+        if filtered_stream_id is not None:
             sql += " AND s.stream_id = ?"
-            params.append(int(selected_stream))
+            params.append(filtered_stream_id)
 
         sql += " ORDER BY " + SORT_OPTIONS[sort]
 

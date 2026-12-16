@@ -7,6 +7,7 @@
 {% endif %}
 
 <form method="POST" action="{{ form_action }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
     <p>
         <label for="title">Название</label><br>

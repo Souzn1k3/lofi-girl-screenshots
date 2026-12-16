@@ -69,6 +69,7 @@
                 <a href="{{ url_for('add_screenshot') }}">Добавить скриншот</a>
                 <span class="user">Вы вошли как {{ g.user['username'] }}</span>
                 <form method="POST" action="{{ url_for('logout') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit">Выйти</button>
                 </form>
             {% else %}
