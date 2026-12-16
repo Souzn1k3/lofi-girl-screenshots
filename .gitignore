@@ -6,3 +6,4 @@ __pycache__/
 venv/
 gallery.db
 .flask_session/
+.pytest_cache/

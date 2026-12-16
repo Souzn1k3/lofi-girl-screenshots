@@ -16,19 +16,12 @@ from flask import (
 from flask_session import Session
 from werkzeug.security import check_password_hash, generate_password_hash
 
-app = Flask(__name__)
-
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "lofi-girl-dev-secret-key")
-app.config["SESSION_TYPE"] = "filesystem"
-app.config["SESSION_FILE_DIR"] = os.path.join(app.root_path, ".flask_session")
-app.config["SESSION_PERMANENT"] = False
-app.config["SESSION_USE_SIGNER"] = True
-Session(app)
-
-DB_PATH = os.environ.get("LOFI_DB", os.path.join(app.root_path, "gallery.db"))
-IMAGES_DIR = os.path.join(app.static_folder, "images")
-
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -57,6 +50,15 @@ CREATE TABLE IF NOT EXISTS screenshots (
 
 DEMO_USERNAME = "demo"
 DEMO_PASSWORD = "lofi1234"
+
+MIN_USERNAME_LENGTH = 3
+MAX_USERNAME_LENGTH = 50
+MIN_PASSWORD_LENGTH = 6
+MAX_TITLE_LENGTH = 120
+MAX_DESCRIPTION_LENGTH = 1000
+MAX_MOOD_LENGTH = 60
+
+ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 STREAMS = [
     (
@@ -105,27 +107,99 @@ SORT_OPTIONS = {
 }
 
 
-def get_db():
-    if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
-    return g.db
+def normalize_sort(value):
+    value = (value or "").strip()
+    if value not in SORT_OPTIONS:
+        return "new"
+    return value
 
 
-@app.teardown_appcontext
-def close_db(exception):
-    db = g.pop("db", None)
-    if db is not None:
-        db.close()
+def validate_registration(username, password, password_confirm):
+    username = (username or "").strip()
+    password = password or ""
+    password_confirm = password_confirm or ""
+
+    errors = []
+
+    if len(username) < MIN_USERNAME_LENGTH:
+        errors.append("Имя пользователя должно содержать минимум 3 символа.")
+    elif len(username) > MAX_USERNAME_LENGTH:
+        errors.append("Имя пользователя не должно быть длиннее 50 символов.")
+
+    if len(password) < MIN_PASSWORD_LENGTH:
+        errors.append("Пароль должен содержать минимум 6 символов.")
+
+    if password != password_confirm:
+        errors.append("Пароли не совпадают.")
+
+    return username, errors
 
 
-def init_db():
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
+def validate_login_form(username, password):
+    username = (username or "").strip()
+    errors = []
 
+    if not username or not password:
+        errors.append("Введите имя пользователя и пароль.")
+
+    return username, errors
+
+
+def validate_screenshot_fields(title, description, mood, image, available_images):
+    title = (title or "").strip()
+    description = (description or "").strip()
+    mood = (mood or "").strip()
+    image = (image or "").strip()
+
+    errors = []
+
+    if not title:
+        errors.append("Укажите название скриншота.")
+    elif len(title) > MAX_TITLE_LENGTH:
+        errors.append("Название не должно быть длиннее 120 символов.")
+
+    if not description:
+        errors.append("Укажите описание скриншота.")
+    elif len(description) > MAX_DESCRIPTION_LENGTH:
+        errors.append("Описание не должно быть длиннее 1000 символов.")
+
+    if len(mood) > MAX_MOOD_LENGTH:
+        errors.append("Настроение не должно быть длиннее 60 символов.")
+
+    if image and image not in available_images:
+        errors.append("Выбранное изображение не найдено в папке static/images.")
+
+    values = {
+        "title": title,
+        "description": description,
+        "mood": mood,
+        "image": image,
+    }
+    return values, errors
+
+
+def parse_stream_id(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None, None
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, "Некорректный стрим."
+
+
+def get_available_images(images_dir):
+    if not images_dir or not os.path.isdir(images_dir):
+        return []
+    return sorted(
+        name
+        for name in os.listdir(images_dir)
+        if os.path.isfile(os.path.join(images_dir, name))
+        and name.lower().endswith(ALLOWED_IMAGE_EXTENSIONS)
+    )
+
+
+def seed_demo_data(db):
     demo = db.execute(
         "SELECT id FROM users WHERE username = ?", (DEMO_USERNAME,)
     ).fetchone()
@@ -167,18 +241,23 @@ def init_db():
             ],
         )
 
-    db.commit()
+
+def init_db(db_path):
+    db = sqlite3.connect(db_path)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(SCHEMA)
+
+    seeded = db.execute(
+        "SELECT value FROM app_meta WHERE key = 'seeded'"
+    ).fetchone()
+
+    if seeded is None:
+        seed_demo_data(db)
+        db.execute("INSERT INTO app_meta (key, value) VALUES ('seeded', '1')")
+        db.commit()
+
     db.close()
-
-
-def get_available_images():
-    if not os.path.isdir(IMAGES_DIR):
-        return []
-    return sorted(
-        name
-        for name in os.listdir(IMAGES_DIR)
-        if name.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
-    )
 
 
 def login_required(view):
@@ -191,38 +270,54 @@ def login_required(view):
     return wrapped_view
 
 
-def read_screenshot_form(db):
-    title = request.form.get("title", "").strip()
-    description = request.form.get("description", "").strip()
-    mood = request.form.get("mood", "").strip()
-    image = request.form.get("image", "").strip()
-    stream_raw = request.form.get("stream_id", "").strip()
+def create_app(test_config=None):
+    app = Flask(__name__)
 
-    errors = []
-    stream_id = None
+    app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "lofi-girl-dev-secret-key")
+    app.config["SESSION_TYPE"] = "filesystem"
+    app.config["SESSION_FILE_DIR"] = os.path.join(app.root_path, ".flask_session")
+    app.config["SESSION_PERMANENT"] = False
+    app.config["SESSION_USE_SIGNER"] = True
+    app.config["DATABASE"] = os.environ.get(
+        "LOFI_DB", os.path.join(app.root_path, "gallery.db")
+    )
+    app.config["IMAGES_DIR"] = os.path.join(app.static_folder, "images")
 
-    if not title:
-        errors.append("Укажите название скриншота.")
-    elif len(title) > 120:
-        errors.append("Название не должно быть длиннее 120 символов.")
+    if test_config:
+        app.config.update(test_config)
 
-    if not description:
-        errors.append("Укажите описание скриншота.")
-    elif len(description) > 1000:
-        errors.append("Описание не должно быть длиннее 1000 символов.")
+    Session(app)
 
-    if len(mood) > 60:
-        errors.append("Настроение не должно быть длиннее 60 символов.")
+    db_path = app.config["DATABASE"]
+    images_dir = app.config["IMAGES_DIR"]
 
-    if image and image not in get_available_images():
-        errors.append("Выбранное изображение не найдено в папке static/images.")
+    def get_db():
+        if "db" not in g:
+            g.db = sqlite3.connect(db_path)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys = ON")
+        return g.db
 
-    if stream_raw:
-        try:
-            stream_id = int(stream_raw)
-        except ValueError:
-            errors.append("Некорректный стрим.")
-        else:
+    @app.teardown_appcontext
+    def close_db(exception):
+        db = g.pop("db", None)
+        if db is not None:
+            db.close()
+
+    def read_screenshot_form(db, available_images):
+        values, errors = validate_screenshot_fields(
+            request.form.get("title", ""),
+            request.form.get("description", ""),
+            request.form.get("mood", ""),
+            request.form.get("image", ""),
+            available_images,
+        )
+
+        stream_id, stream_error = parse_stream_id(request.form.get("stream_id", ""))
+
+        if stream_error:
+            errors.append(stream_error)
+        elif stream_id is not None:
             stream = db.execute(
                 "SELECT 1 FROM streams WHERE id = ?", (stream_id,)
             ).fetchone()
@@ -230,392 +325,362 @@ def read_screenshot_form(db):
                 errors.append("Выбранный стрим не найден.")
                 stream_id = None
 
-    values = {
-        "title": title,
-        "description": description,
-        "mood": mood,
-        "image": image,
-        "stream_id": stream_id,
-    }
-    return values, errors
+        values["stream_id"] = stream_id
+        return values, errors
 
+    @app.before_request
+    def load_logged_in_user():
+        user_id = session.get("user_id")
 
-@app.before_request
-def load_logged_in_user():
-    user_id = session.get("user_id")
+        if user_id is None:
+            g.user = None
+            return
 
-    if user_id is None:
-        g.user = None
-        return
+        g.user = get_db().execute(
+            "SELECT id, username FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
 
-    g.user = get_db().execute(
-        "SELECT id, username FROM users WHERE id = ?", (user_id,)
-    ).fetchone()
+        if g.user is None:
+            session.clear()
 
-    if g.user is None:
-        session.clear()
+    @app.errorhandler(403)
+    def forbidden(error):
+        return (
+            render_template(
+                "error.html",
+                message="Доступ запрещён: этот скриншот принадлежит другому пользователю.",
+            ),
+            403,
+        )
 
+    @app.errorhandler(404)
+    def not_found(error):
+        return render_template("error.html", message="Страница или запись не найдены."), 404
 
-@app.errorhandler(403)
-def forbidden(error):
-    return (
-        render_template(
-            "error.html",
-            message="Доступ запрещён: этот скриншот принадлежит другому пользователю.",
-        ),
-        403,
-    )
+    @app.errorhandler(sqlite3.Error)
+    def database_error(error):
+        app.logger.exception("Ошибка базы данных: %s", error)
+        db = g.get("db")
+        if db is not None:
+            db.rollback()
+        return (
+            render_template(
+                "error.html",
+                message="Произошла ошибка при работе с базой данных. Попробуйте ещё раз.",
+            ),
+            500,
+        )
 
+    @app.route("/")
+    @login_required
+    def index():
+        db = get_db()
+        user_id = g.user["id"]
 
-@app.errorhandler(404)
-def not_found(error):
-    return render_template("error.html", message="Страница или запись не найдены."), 404
+        query = request.args.get("q", "").strip()
+        selected_mood = request.args.get("mood", "").strip()
+        selected_stream = request.args.get("stream", "").strip()
+        sort = normalize_sort(request.args.get("sort", "new"))
 
-
-@app.errorhandler(sqlite3.Error)
-def database_error(error):
-    app.logger.exception("Ошибка базы данных: %s", error)
-    db = g.get("db")
-    if db is not None:
-        db.rollback()
-    return (
-        render_template(
-            "error.html",
-            message="Произошла ошибка при работе с базой данных. Попробуйте ещё раз.",
-        ),
-        500,
-    )
-
-
-@app.route("/")
-@login_required
-def index():
-    db = get_db()
-    user_id = g.user["id"]
-
-    query = request.args.get("q", "").strip()
-    selected_mood = request.args.get("mood", "").strip()
-    selected_stream = request.args.get("stream", "").strip()
-    sort = request.args.get("sort", "new").strip()
-    if sort not in SORT_OPTIONS:
-        sort = "new"
-
-    sql = """
-        SELECT s.*, st.title AS stream_title, st.url AS stream_url
-        FROM screenshots AS s
-        LEFT JOIN streams AS st ON st.id = s.stream_id
-        WHERE s.user_id = ?
-    """
-    params = [user_id]
-
-    if query:
-        sql += " AND (LOWER(s.title) LIKE LOWER(?) OR LOWER(s.description) LIKE LOWER(?))"
-        like = "%" + query + "%"
-        params.append(like)
-        params.append(like)
-
-    if selected_mood:
-        sql += " AND s.mood = ?"
-        params.append(selected_mood)
-
-    if selected_stream.isdigit():
-        sql += " AND s.stream_id = ?"
-        params.append(int(selected_stream))
-
-    sql += " ORDER BY " + SORT_OPTIONS[sort]
-
-    screenshots = db.execute(sql, params).fetchall()
-
-    moods = [
-        row["mood"]
-        for row in db.execute(
-            """
-            SELECT DISTINCT mood
-            FROM screenshots
-            WHERE user_id = ? AND mood != ''
-            ORDER BY mood
-            """,
-            (user_id,),
-        ).fetchall()
-    ]
-
-    streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
-
-    total_count = db.execute(
-        "SELECT COUNT(*) AS count FROM screenshots WHERE user_id = ?",
-        (user_id,),
-    ).fetchone()["count"]
-
-    return render_template(
-        "index.html",
-        screenshots=screenshots,
-        total_count=total_count,
-        query=query,
-        selected_mood=selected_mood,
-        selected_stream=selected_stream,
-        sort=sort,
-        moods=moods,
-        streams=streams,
-    )
-
-
-@app.route("/screenshots/<int:screenshot_id>")
-@login_required
-def detail(screenshot_id):
-    screenshot = get_db().execute(
+        sql = """
+            SELECT s.*, st.title AS stream_title, st.url AS stream_url
+            FROM screenshots AS s
+            LEFT JOIN streams AS st ON st.id = s.stream_id
+            WHERE s.user_id = ?
         """
-        SELECT s.*, st.title AS stream_title, st.url AS stream_url
-        FROM screenshots AS s
-        LEFT JOIN streams AS st ON st.id = s.stream_id
-        WHERE s.id = ?
-        """,
-        (screenshot_id,),
-    ).fetchone()
+        params = [user_id]
 
-    if screenshot is None:
-        abort(404)
+        if query:
+            sql += " AND (LOWER(s.title) LIKE LOWER(?) OR LOWER(s.description) LIKE LOWER(?))"
+            like = "%" + query + "%"
+            params.append(like)
+            params.append(like)
 
-    if screenshot["user_id"] != g.user["id"]:
-        abort(403)
+        if selected_mood:
+            sql += " AND s.mood = ?"
+            params.append(selected_mood)
 
-    return render_template("detail.html", screenshot=screenshot)
+        if selected_stream.isdigit():
+            sql += " AND s.stream_id = ?"
+            params.append(int(selected_stream))
 
+        sql += " ORDER BY " + SORT_OPTIONS[sort]
 
-@app.route("/screenshots/add", methods=["GET", "POST"])
-@login_required
-def add_screenshot():
-    db = get_db()
-    streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
+        screenshots = db.execute(sql, params).fetchall()
 
-    if request.method == "POST":
-        values, errors = read_screenshot_form(db)
+        moods = [
+            row["mood"]
+            for row in db.execute(
+                """
+                SELECT DISTINCT mood
+                FROM screenshots
+                WHERE user_id = ? AND mood != ''
+                ORDER BY mood
+                """,
+                (user_id,),
+            ).fetchall()
+        ]
 
-        if errors:
-            return render_template(
-                "add.html",
-                errors=errors,
-                streams=streams,
-                available_images=get_available_images(),
-                title=values["title"],
-                description=values["description"],
-                mood=values["mood"],
-                selected_image=values["image"],
-                selected_stream=values["stream_id"] or 0,
+        streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
+
+        total_count = db.execute(
+            "SELECT COUNT(*) AS count FROM screenshots WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()["count"]
+
+        return render_template(
+            "index.html",
+            screenshots=screenshots,
+            total_count=total_count,
+            query=query,
+            selected_mood=selected_mood,
+            selected_stream=selected_stream,
+            sort=sort,
+            moods=moods,
+            streams=streams,
+        )
+
+    @app.route("/screenshots/<int:screenshot_id>")
+    @login_required
+    def detail(screenshot_id):
+        screenshot = get_db().execute(
+            """
+            SELECT s.*, st.title AS stream_title, st.url AS stream_url
+            FROM screenshots AS s
+            LEFT JOIN streams AS st ON st.id = s.stream_id
+            WHERE s.id = ?
+            """,
+            (screenshot_id,),
+        ).fetchone()
+
+        if screenshot is None:
+            abort(404)
+
+        if screenshot["user_id"] != g.user["id"]:
+            abort(403)
+
+        return render_template("detail.html", screenshot=screenshot)
+
+    @app.route("/screenshots/add", methods=["GET", "POST"])
+    @login_required
+    def add_screenshot():
+        db = get_db()
+        streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
+        available_images = get_available_images(images_dir)
+
+        if request.method == "POST":
+            values, errors = read_screenshot_form(db, available_images)
+
+            if errors:
+                return render_template(
+                    "add.html",
+                    errors=errors,
+                    streams=streams,
+                    available_images=available_images,
+                    title=values["title"],
+                    description=values["description"],
+                    mood=values["mood"],
+                    selected_image=values["image"],
+                    selected_stream=values["stream_id"] or 0,
+                )
+
+            db.execute(
+                """
+                INSERT INTO screenshots
+                    (user_id, stream_id, title, description, mood, image)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    g.user["id"],
+                    values["stream_id"],
+                    values["title"],
+                    values["description"],
+                    values["mood"],
+                    values["image"],
+                ),
             )
+            db.commit()
+
+            flash("Скриншот добавлен.", "success")
+            return redirect(url_for("index"))
+
+        return render_template(
+            "add.html",
+            streams=streams,
+            available_images=available_images,
+        )
+
+    @app.route("/screenshots/<int:screenshot_id>/edit", methods=["GET", "POST"])
+    @login_required
+    def edit_screenshot(screenshot_id):
+        db = get_db()
+        screenshot = db.execute(
+            "SELECT * FROM screenshots WHERE id = ?",
+            (screenshot_id,),
+        ).fetchone()
+
+        if screenshot is None:
+            abort(404)
+
+        if screenshot["user_id"] != g.user["id"]:
+            abort(403)
+
+        streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
+        available_images = get_available_images(images_dir)
+
+        if request.method == "POST":
+            values, errors = read_screenshot_form(db, available_images)
+
+            if errors:
+                return render_template(
+                    "edit.html",
+                    screenshot=screenshot,
+                    errors=errors,
+                    streams=streams,
+                    available_images=available_images,
+                    title=values["title"],
+                    description=values["description"],
+                    mood=values["mood"],
+                    selected_image=values["image"],
+                    selected_stream=values["stream_id"] or 0,
+                )
+
+            db.execute(
+                """
+                UPDATE screenshots
+                SET title = ?, description = ?, mood = ?, image = ?, stream_id = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (
+                    values["title"],
+                    values["description"],
+                    values["mood"],
+                    values["image"],
+                    values["stream_id"],
+                    screenshot_id,
+                    g.user["id"],
+                ),
+            )
+            db.commit()
+
+            flash("Изменения сохранены.", "success")
+            return redirect(url_for("detail", screenshot_id=screenshot_id))
+
+        return render_template(
+            "edit.html",
+            screenshot=screenshot,
+            streams=streams,
+            available_images=available_images,
+            selected_stream=screenshot["stream_id"] or 0,
+        )
+
+    @app.route("/screenshots/<int:screenshot_id>/delete", methods=["POST"])
+    @login_required
+    def delete_screenshot(screenshot_id):
+        db = get_db()
+        screenshot = db.execute(
+            "SELECT id, user_id FROM screenshots WHERE id = ?",
+            (screenshot_id,),
+        ).fetchone()
+
+        if screenshot is None:
+            abort(404)
+
+        if screenshot["user_id"] != g.user["id"]:
+            abort(403)
 
         db.execute(
-            """
-            INSERT INTO screenshots
-                (user_id, stream_id, title, description, mood, image)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                g.user["id"],
-                values["stream_id"],
-                values["title"],
-                values["description"],
-                values["mood"],
-                values["image"],
-            ),
+            "DELETE FROM screenshots WHERE id = ? AND user_id = ?",
+            (screenshot_id, g.user["id"]),
         )
         db.commit()
 
-        flash("Скриншот добавлен.", "success")
+        flash("Скриншот удалён.", "success")
         return redirect(url_for("index"))
 
-    return render_template(
-        "add.html",
-        streams=streams,
-        available_images=get_available_images(),
-    )
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if g.user is not None:
+            return redirect(url_for("index"))
 
-
-@app.route("/screenshots/<int:screenshot_id>/edit", methods=["GET", "POST"])
-@login_required
-def edit_screenshot(screenshot_id):
-    db = get_db()
-    screenshot = db.execute(
-        "SELECT * FROM screenshots WHERE id = ?",
-        (screenshot_id,),
-    ).fetchone()
-
-    if screenshot is None:
-        abort(404)
-
-    if screenshot["user_id"] != g.user["id"]:
-        abort(403)
-
-    streams = db.execute("SELECT id, title FROM streams ORDER BY title").fetchall()
-
-    if request.method == "POST":
-        values, errors = read_screenshot_form(db)
-
-        if errors:
-            return render_template(
-                "edit.html",
-                screenshot=screenshot,
-                errors=errors,
-                streams=streams,
-                available_images=get_available_images(),
-                title=values["title"],
-                description=values["description"],
-                mood=values["mood"],
-                selected_image=values["image"],
-                selected_stream=values["stream_id"] or 0,
+        if request.method == "POST":
+            password = request.form.get("password", "")
+            password_confirm = request.form.get("password_confirm", "")
+            username, errors = validate_registration(
+                request.form.get("username", ""), password, password_confirm
             )
 
-        db.execute(
-            """
-            UPDATE screenshots
-            SET title = ?, description = ?, mood = ?, image = ?, stream_id = ?
-            WHERE id = ? AND user_id = ?
-            """,
-            (
-                values["title"],
-                values["description"],
-                values["mood"],
-                values["image"],
-                values["stream_id"],
-                screenshot_id,
-                g.user["id"],
-            ),
-        )
-        db.commit()
+            if not errors:
+                db = get_db()
+                exists = db.execute(
+                    "SELECT 1 FROM users WHERE username = ?", (username,)
+                ).fetchone()
 
-        flash("Изменения сохранены.", "success")
-        return redirect(url_for("detail", screenshot_id=screenshot_id))
-
-    return render_template(
-        "edit.html",
-        screenshot=screenshot,
-        streams=streams,
-        available_images=get_available_images(),
-        selected_stream=screenshot["stream_id"] or 0,
-    )
-
-
-@app.route("/screenshots/<int:screenshot_id>/delete", methods=["POST"])
-@login_required
-def delete_screenshot(screenshot_id):
-    db = get_db()
-    screenshot = db.execute(
-        "SELECT id, user_id FROM screenshots WHERE id = ?",
-        (screenshot_id,),
-    ).fetchone()
-
-    if screenshot is None:
-        abort(404)
-
-    if screenshot["user_id"] != g.user["id"]:
-        abort(403)
-
-    db.execute(
-        "DELETE FROM screenshots WHERE id = ? AND user_id = ?",
-        (screenshot_id, g.user["id"]),
-    )
-    db.commit()
-
-    flash("Скриншот удалён.", "success")
-    return redirect(url_for("index"))
-
-
-@app.route("/register", methods=["GET", "POST"])
-def register():
-    if g.user is not None:
-        return redirect(url_for("index"))
-
-    if request.method == "POST":
-        username = request.form.get("username", "").strip()
-        password = request.form.get("password", "")
-        password_confirm = request.form.get("password_confirm", "")
-
-        errors = []
-
-        if len(username) < 3:
-            errors.append("Имя пользователя должно содержать минимум 3 символа.")
-        elif len(username) > 50:
-            errors.append("Имя пользователя не должно быть длиннее 50 символов.")
-
-        if len(password) < 6:
-            errors.append("Пароль должен содержать минимум 6 символов.")
-
-        if password != password_confirm:
-            errors.append("Пароли не совпадают.")
-
-        if not errors:
-            db = get_db()
-            exists = db.execute(
-                "SELECT 1 FROM users WHERE username = ?", (username,)
-            ).fetchone()
-
-            if exists is not None:
-                errors.append("Пользователь с таким именем уже существует.")
-            else:
-                try:
-                    cursor = db.execute(
-                        "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                        (username, generate_password_hash(password)),
-                    )
-                    db.commit()
-                except sqlite3.IntegrityError:
-                    db.rollback()
+                if exists is not None:
                     errors.append("Пользователь с таким именем уже существует.")
                 else:
-                    session.clear()
-                    session["user_id"] = cursor.lastrowid
-                    flash("Регистрация прошла успешно.", "success")
-                    return redirect(url_for("index"))
+                    try:
+                        cursor = db.execute(
+                            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                            (username, generate_password_hash(password)),
+                        )
+                        db.commit()
+                    except sqlite3.IntegrityError:
+                        db.rollback()
+                        errors.append("Пользователь с таким именем уже существует.")
+                    else:
+                        session.clear()
+                        session["user_id"] = cursor.lastrowid
+                        flash("Регистрация прошла успешно.", "success")
+                        return redirect(url_for("index"))
 
-        if errors:
-            return render_template("register.html", errors=errors, username=username)
+            if errors:
+                return render_template("register.html", errors=errors, username=username)
 
-    return render_template("register.html")
+        return render_template("register.html")
 
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if g.user is not None:
+            return redirect(url_for("index"))
 
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if g.user is not None:
-        return redirect(url_for("index"))
+        if request.method == "POST":
+            password = request.form.get("password", "")
+            username, errors = validate_login_form(
+                request.form.get("username", ""), password
+            )
 
-    if request.method == "POST":
-        username = request.form.get("username", "").strip()
-        password = request.form.get("password", "")
+            user = None
 
-        errors = []
-        user = None
+            if not errors:
+                user = get_db().execute(
+                    "SELECT * FROM users WHERE username = ?", (username,)
+                ).fetchone()
 
-        if not username or not password:
-            errors.append("Введите имя пользователя и пароль.")
-        else:
-            user = get_db().execute(
-                "SELECT * FROM users WHERE username = ?", (username,)
-            ).fetchone()
+            if not errors and (
+                user is None or not check_password_hash(user["password_hash"], password)
+            ):
+                errors.append("Неверное имя пользователя или пароль.")
 
-        if not errors and (
-            user is None or not check_password_hash(user["password_hash"], password)
-        ):
-            errors.append("Неверное имя пользователя или пароль.")
+            if errors:
+                return render_template("login.html", errors=errors, username=username)
 
-        if errors:
-            return render_template("login.html", errors=errors, username=username)
+            session.clear()
+            session["user_id"] = user["id"]
+            flash("Вы вошли в систему.", "success")
+            return redirect(url_for("index"))
 
+        return render_template("login.html")
+
+    @app.route("/logout", methods=["POST"])
+    def logout():
         session.clear()
-        session["user_id"] = user["id"]
-        flash("Вы вошли в систему.", "success")
-        return redirect(url_for("index"))
+        flash("Вы вышли из системы.", "success")
+        return redirect(url_for("login"))
 
-    return render_template("login.html")
-
-
-@app.route("/logout", methods=["POST"])
-def logout():
-    session.clear()
-    flash("Вы вышли из системы.", "success")
-    return redirect(url_for("login"))
-
-
-init_db()
+    init_db(db_path)
+    return app
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    create_app().run(debug=True)
